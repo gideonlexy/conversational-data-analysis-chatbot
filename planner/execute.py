@@ -1,173 +1,210 @@
 import pandas as pd
 import plotly.express as px
 from pandas.api.types import is_numeric_dtype
-from tools.data_tools import (
-    describe_data,
-    summary_statistics,
-    groupby_aggregate,
-    groupby_month
-)
+
+from tools.data_tools import describe_data, groupby_month, summary_statistics
+
+
+AGG_FUNC_MAP = {
+    "average": "mean",
+    "mean": "mean",
+    "sum": "sum",
+    "max": "max",
+    "min": "min",
+    "median": "median",
+}
+
 
 def execute_plan(plan, df):
+    try:
+        return _execute_plan(plan, df)
+    except Exception as exc:
+        return {"error": f"Execution failed: {exc}"}, None, ""
 
+
+def _execute_plan(plan, df):
     op = plan["operation"]
 
-    # ===== apply filters (if any) =====
-    filters = plan.get("filters", [])
-    if filters:
-        for f in filters:
-            col = f["column"]
-            operator = f["operator"]
-            val = f["value"]
+    df, filter_error, base_df_expr = _apply_filters(df, plan.get("filters", []))
+    if filter_error:
+        return _error(filter_error)
 
-            if col not in df.columns:
-                return {"error": f"Column '{col}' not found"}, None, ""
+    if df.empty and op not in {"summary", "describe"}:
+        return _error("No rows matched the requested filters.")
 
-            # Convert numeric values if needed
-            if is_numeric_dtype(df[col]):
-                try:
-                    val = float(val)
-                except:
-                    pass
-
-            if operator == "==":
-                df = df[df[col] == val]
-            elif operator == "!=":
-                df = df[df[col] != val]
-            elif operator == ">":
-                df = df[df[col] > val]
-            elif operator == "<":
-                df = df[df[col] < val]
-            elif operator == ">=":
-                df = df[df[col] >= val]
-            elif operator == "<=":
-                df = df[df[col] <= val]
-
-    # === summary ===
     if op == "summary":
-        result = describe_data(df)
-        return result, None, ""
+        return describe_data(df), None, ""
 
-    # === describe numeric stats ===
     if op == "describe":
-        result = summary_statistics(df)
-        return result, None, ""
+        return summary_statistics(df), None, ""
 
-    # === generic aggregate (sum, mean, median, etc.) ===
     if op == "aggregate":
-        func = plan["aggregate_function"]
-        col = plan["aggregate_column"]
+        col = plan.get("aggregate_column")
+        func = _normalize_agg_func(plan.get("aggregate_function"))
 
-        if col is None:
-            return {"error": "Planner did not provide column"}, None, ""
+        column_error = _check_column(df, col, "aggregate column")
+        if column_error:
+            return _error(column_error)
+        if not func:
+            return _error(f"Unknown aggregate function '{plan.get('aggregate_function')}'.")
+        if not is_numeric_dtype(df[col]):
+            return _error(f"Column '{col}' must be numeric for aggregation.")
 
-        if func in ("average", "mean"):
-            value = df[col].mean()
-        elif func == "sum":
-            value = df[col].sum()
-        elif func == "max":
-            value = df[col].max()
-        elif func == "min":
-            value = df[col].min()
-        elif func == "median":
-            value = df[col].median()
-        else:
-            return {"error": f"Unknown aggregate function {func}"}, None, ""
+        value = getattr(df[col], func)()
+        code = f"{base_df_expr}['{col}'].{func}()"
+        return {col: _json_safe(value)}, None, code
 
-        # code preview (corrected)
-        func_map = {
-            "average": "mean",
-            "mean": "mean",
-            "sum": "sum",
-            "max": "max",
-            "min": "min",
-            "median": "median"
-        }
-        pandas_func = func_map.get(func, "mean")
-
-        filter_expr = ""
-        for f in plan.get("filters", []):
-            filter_expr += f"(df['{f['column']}'] {f['operator']} '{f['value']}']) & "
-
-        if filter_expr:
-            filter_expr = filter_expr.rstrip("& ")
-            code = f"df[{filter_expr}]['{col}'].{pandas_func}()"
-        else:
-            code = f"df['{col}'].{pandas_func}()"
-
-        return {col: value}, None, code
-
-    # === groupby aggregate ===
     if op == "groupby":
-        group = plan["groupby_column"]
-        col = plan["aggregate_column"]
-        func = plan["aggregate_function"]
+        group = plan.get("groupby_column")
+        col = plan.get("aggregate_column")
+        func = _normalize_agg_func(plan.get("aggregate_function"))
 
-        # ---- build code preview filter expression first ----
-        conditions = []
-        for f in plan.get("filters", []):
-            conditions.append(
-                f"(df['{f['column']}'] {f['operator']} '{f['value']}'])"
-            )
+        column_error = _check_column(df, group, "groupby column")
+        if column_error:
+            return _error(column_error)
+        column_error = _check_column(df, col, "aggregate column")
+        if column_error:
+            return _error(column_error)
+        if not func:
+            return _error(f"Unknown aggregate function '{plan.get('aggregate_function')}'.")
+        if not is_numeric_dtype(df[col]):
+            return _error(f"Column '{col}' must be numeric for aggregation.")
 
-        if conditions:
-            base_df_expr = f"df[{ ' & '.join(conditions) }]"
-        else:
-            base_df_expr = "df"
-
-        # ---- after filtering, check how many categories remain ----
-        unique_vals = df[group].nunique() if group in df.columns else 0
-
-        # ---- if only one category exists → treat as aggregate ----
+        unique_vals = df[group].dropna().nunique()
         if unique_vals <= 1:
-
-            # actual calculation
-            if func in ("average", "mean"):
-                value = df[col].mean()
-            elif func == "sum":
-                value = df[col].sum()
-            elif func == "max":
-                value = df[col].max()
-            elif func == "min":
-                value = df[col].min()
-            elif func == "median":
-                value = df[col].median()
-            else:
-                return {"error": f"Unknown aggregate function {func}"}, None, ""
-
-            label = df[group].iloc[0] if len(df) else group
-
-            # correct preview code:
+            value = getattr(df[col], func)()
+            label = str(df[group].dropna().iloc[0]) if df[group].dropna().size else group
             code = f"{base_df_expr}['{col}'].{func}()"
+            return {label: _json_safe(value)}, None, code
 
-            return {label: value}, None, code
-
-        # ---- normal groupby for multi-category results ----
-        result = df.groupby(group)[col].agg(func).to_dict()
+        grouped = df.groupby(group, dropna=True)[col].agg(func).dropna()
+        result = {str(k): _json_safe(v) for k, v in grouped.to_dict().items()}
+        if not result:
+            return _error("The groupby operation returned no results.")
 
         fig = px.bar(
             x=list(result.keys()),
             y=list(result.values()),
-            labels={"x": group, "y": f"{func}({col})"}
+            labels={"x": group, "y": f"{func}({col})"},
         )
-
-        # correct preview code with filters included
         code = f"{base_df_expr}.groupby('{group}')['{col}'].{func}()"
-
         return result, fig, code
 
-    # === groupby month ===
     if op == "groupby_month":
-        date_col = plan["groupby_column"]
-        agg_col = plan["aggregate_column"]
+        date_col = plan.get("groupby_column")
+        agg_col = plan.get("aggregate_column")
+        func = _normalize_agg_func(plan.get("aggregate_function") or "sum")
 
-        result = groupby_month(df, date_col, agg_col)
-        fig = px.line(x=list(result.keys()), y=list(result.values()))
-        code = (
-            f"df.groupby(df['{date_col}'].dt.to_period('M'))['{agg_col}'].sum()"
+        column_error = _check_column(df, date_col, "date column")
+        if column_error:
+            return _error(column_error)
+        column_error = _check_column(df, agg_col, "aggregate column")
+        if column_error:
+            return _error(column_error)
+        if not func:
+            return _error(f"Unknown aggregate function '{plan.get('aggregate_function')}'.")
+        if not is_numeric_dtype(df[agg_col]):
+            return _error(f"Column '{agg_col}' must be numeric for monthly aggregation.")
+
+        result = groupby_month(df, date_col, agg_col, func)
+        if not result:
+            return _error("The monthly aggregation returned no results.")
+
+        fig = px.line(
+            x=list(result.keys()),
+            y=list(result.values()),
+            labels={"x": "Month", "y": f"{func}({agg_col})"},
         )
-
+        code = (
+            f"{base_df_expr}.assign(year_month=pd.to_datetime("
+            f"{base_df_expr}['{date_col}']).dt.to_period('M'))"
+            f".groupby('year_month')['{agg_col}'].{func}()"
+        )
         return result, fig, code
 
-    # fallback
-    return {}, None, ""
+    return _error(f"Unsupported operation '{op}'.")
+
+
+def _apply_filters(df, filters):
+    filtered_df = df
+    conditions = []
+
+    for filter_spec in filters or []:
+        col = filter_spec["column"]
+        operator = filter_spec["operator"]
+        raw_value = filter_spec["value"]
+
+        if col not in filtered_df.columns:
+            return filtered_df, f"Column '{col}' not found for filter.", "df"
+
+        series = filtered_df[col]
+        value, value_error = _coerce_filter_value(series, raw_value, col)
+        if value_error:
+            return filtered_df, value_error, "df"
+
+        try:
+            mask = _build_filter_mask(series, operator, value)
+        except TypeError:
+            return filtered_df, f"Cannot apply filter '{col} {operator} {raw_value}'.", "df"
+
+        filtered_df = filtered_df[mask]
+        conditions.append(f"(df['{col}'] {operator} {_repr_value(value)})")
+
+    if not conditions:
+        return filtered_df, None, "df"
+
+    return filtered_df, None, f"df[{' & '.join(conditions)}]"
+
+
+def _build_filter_mask(series, operator, value):
+    if operator == "==":
+        return series == value
+    if operator == "!=":
+        return series != value
+    if operator == ">":
+        return series > value
+    if operator == "<":
+        return series < value
+    if operator == ">=":
+        return series >= value
+    if operator == "<=":
+        return series <= value
+    raise ValueError(f"Unsupported filter operator '{operator}'.")
+
+
+def _coerce_filter_value(series, value, column):
+    if is_numeric_dtype(series):
+        try:
+            return float(value), None
+        except (TypeError, ValueError):
+            return value, f"Filter value '{value}' is not numeric for column '{column}'."
+
+    return value, None
+
+
+def _normalize_agg_func(func):
+    return AGG_FUNC_MAP.get(func)
+
+
+def _check_column(df, column, label):
+    if not column:
+        return f"Planner did not provide a {label}."
+    if column not in df.columns:
+        return f"Column '{column}' not found for {label}."
+    return None
+
+
+def _error(message):
+    return {"error": message}, None, ""
+
+
+def _json_safe(value):
+    if pd.isna(value):
+        return None
+    if hasattr(value, "item"):
+        return value.item()
+    return value
+
+
+def _repr_value(value):
+    return repr(value)
