@@ -184,3 +184,55 @@ def classify_columns(df: pd.DataFrame) -> dict:
 
     return classification
 
+
+def _json_safe_value(value):
+    if pd.isna(value):
+        return None
+    if hasattr(value, "item"):
+        value = value.item()
+    return str(value) if not isinstance(value, (int, float, bool, str)) else value
+
+
+def build_column_context(df: pd.DataFrame, max_sample_values: int = 8) -> dict:
+    """
+    Builds compact dataset context for the LLM planner.
+    Includes semantic column classes plus sample categorical values for filters.
+    """
+    classes = classify_columns(df)
+    context = {
+        "columns": list(df.columns),
+        "classes": classes,
+        "sample_values": {},
+        "numeric_ranges": {},
+        "datetime_ranges": {},
+    }
+
+    sample_columns = classes["categorical"] + classes["boolean"]
+    for col in sample_columns:
+        values = (
+            df[col]
+            .dropna()
+            .drop_duplicates()
+            .head(max_sample_values)
+            .map(_json_safe_value)
+            .tolist()
+        )
+        context["sample_values"][col] = values
+
+    for col in classes["numeric"]:
+        numeric = pd.to_numeric(df[col], errors="coerce").dropna()
+        if not numeric.empty:
+            context["numeric_ranges"][col] = {
+                "min": _json_safe_value(numeric.min()),
+                "max": _json_safe_value(numeric.max()),
+            }
+
+    for col in classes["datetime"]:
+        parsed = pd.to_datetime(df[col], errors="coerce").dropna()
+        if not parsed.empty:
+            context["datetime_ranges"][col] = {
+                "min": str(parsed.min().date()),
+                "max": str(parsed.max().date()),
+            }
+
+    return context
